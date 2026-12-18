@@ -1,0 +1,6 @@
+.workbuddy/
+PLAN.md
+PUBLISH.md
+console-fallback.js
+_scan*/
+*.log
