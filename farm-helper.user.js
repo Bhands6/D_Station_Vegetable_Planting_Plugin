@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name         社区菜园管家（DeepCommunity Farm Helper）
-// @namespace    https://github.com/Bhands6/deepcommunity-farm-helper
+// @namespace    https://github.com/Bhands6/D_Station_Vegetable_Planting_Plugin
 // @version      0.14.3
 // @description  社区菜园看板与自动打理：三分区地块（露天/温室/茶田）、果园、加工领取、卖菜/订单、邻居帮工。总开关默认关闭。
 // @author       Bhands
 // @license      MIT
-// @homepageURL  https://github.com/Bhands6/deepcommunity-farm-helper
-// @supportURL   https://github.com/Bhands6/deepcommunity-farm-helper/issues
-// @downloadURL  https://raw.githubusercontent.com/Bhands6/deepcommunity-farm-helper/main/farm-helper.user.js
-// @updateURL    https://raw.githubusercontent.com/Bhands6/deepcommunity-farm-helper/main/farm-helper.user.js
+// @homepageURL  https://github.com/Bhands6/D_Station_Vegetable_Planting_Plugin
+// @supportURL   https://github.com/Bhands6/D_Station_Vegetable_Planting_Plugin/issues
+// @downloadURL  https://raw.githubusercontent.com/Bhands6/D_Station_Vegetable_Planting_Plugin/main/farm-helper.user.js
+// @updateURL    https://raw.githubusercontent.com/Bhands6/D_Station_Vegetable_Planting_Plugin/main/farm-helper.user.js
 // @match        https://deepcommunity.top/*
 // @run-at       document-idle
 // @grant        GM_setClipboard

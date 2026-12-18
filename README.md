@@ -22,7 +22,7 @@
 在已安装 Tampermonkey 的浏览器中打开：
 
 ```
-https://raw.githubusercontent.com/Bhands6/deepcommunity-farm-helper/main/farm-helper.user.js
+https://raw.githubusercontent.com/Bhands6/D_Station_Vegetable_Planting_Plugin/main/farm-helper.user.js
 ```
 
 Tampermonkey 会弹出安装页 → 点击「安装」。
@@ -163,7 +163,7 @@ location.reload();
 点标题栏 `↺` 重置到左下角；也可以拖动或调小尺寸。
 
 **Q：站点更新后脚本失效？**
-打开面板 → 展开「结构导出」→ 点「复制结构摘要」或「诊断包」，带版本号提交到 [Issues](https://github.com/Bhands6/deepcommunity-farm-helper/issues)。
+打开面板 → 展开「结构导出」→ 点「复制结构摘要」或「诊断包」，带版本号提交到 [Issues](https://github.com/Bhands6/D_Station_Vegetable_Planting_Plugin/issues)。
 
 ---
 
