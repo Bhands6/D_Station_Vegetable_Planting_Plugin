@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         社区菜园管家（DeepCommunity Farm Helper）
 // @namespace    https://github.com/Bhands6/D_Station_Vegetable_Planting_Plugin
-// @version      0.14.3
+// @version      0.14.4
 // @description  社区菜园看板与自动打理：三分区地块（露天/温室/茶田）、果园、加工领取、卖菜/订单、邻居帮工。总开关默认关闭。
 // @author       Bhands
 // @license      MIT
@@ -34,7 +34,7 @@
 
   const API = '/api';
   const TAG = '[farm-p2]';
-  const VER = '0.14.3';
+  const VER = '0.14.4';
   const log = (...a) => { try { console.log(TAG, ...a); } catch { /* noop */ } };
 
   const hasGMClip = typeof GM_setClipboard === 'function';
@@ -305,8 +305,8 @@
       orderRound: num(s.order_round, 0),
       classCounts: {
         outdoor: num(s.unlocked_plots, 0),
-        greenhouse: s.has_greenhouse ? num(s.greenhouse_plots, 4) : 0,
-        tea: num(s.tea_field_plots, 0),
+        greenhouse: s.has_greenhouse ? (num(s.greenhouse_plots, 0) || 4) : 0,
+        tea: num(s.tea_field_plots, 0) || 3, // 前端：W.tea_field_plots || 3（茶田初始 3 块）
       },
     };
   }
@@ -320,13 +320,17 @@
     weed: { label: '除草' },
     debug: { label: '除虫' },
     harvest: { label: '收获' },
-    fertilize: { label: '施肥', needs: 'item' },
-    purify: { label: '净化' },
-    uproot: { label: '铲除', danger: true },
+    fertilize: { label: '用道具', needs: 'item' },
+    purify: { label: '净化', note: '消耗净化剂' },
+    shovel: { label: '铲除', danger: true, note: '清除未成熟作物，不可撤销' },
+    uproot: { label: '铲除邪恶植物', danger: true },
   };
 
-  const FERT_KEYS = ['fertilizer_yield', 'fertilizer_quality', 'compost', 'growth_potion', 'mutation_potion'];
+  // 与站点前端一致：肥料按「提质 → 增产 → 堆肥 → 催熟 → 变异」优先
+  const FERT_KEYS = ['fertilizer_quality', 'fertilizer_yield', 'compost', 'growth_potion', 'mutation_potion'];
   const TRAP_KEYS = ['chili_trap', 'wither_sticker'];
+  // v3 新增药剂（前端 er.slice(1,6)，对应 /plot/action {action:'treat'}）
+  const TREAT_KEYS = ['insecticide', 'herbicide', 'acid_spray', 'anti_wilt', 'weather_cover'];
 
   // 道具中文名（取自站点文案），取不到就退回 id
   const ITEM_NAMES = {
@@ -337,11 +341,25 @@
     mutation_potion: '变异营养液',
     chili_trap: '辣椒陷阱',
     wither_sticker: '枯萎贴纸',
-    purifier: '净化器',
+    insecticide: '除虫剂',
+    herbicide: '除草剂',
+    acid_spray: '抗酸雨药剂',
+    anti_wilt: '防枯萎药剂',
+    weather_cover: '稳候防护罩',
+    preservative: '防腐剂',
+    dog_battery: '机械狗电池',
+    purifier: '净化剂',
     dog_food: '狗粮',
     night_suit: '隐身夜行衣',
     mystery_404: '神秘盲盒种子',
   };
+
+  /** 道具对应的 /plot/action 动作名（前端：药剂 treat / 陷阱 set_trap / 其余 fertilize） */
+  function itemActionOf(id) {
+    if (TREAT_KEYS.includes(id)) return 'treat';
+    if (TRAP_KEYS.includes(id)) return 'set_trap';
+    return 'fertilize';
+  }
 
   const POSITIVE = (v) => num(v, 0) > 0;
 
@@ -357,8 +375,25 @@
   function itemList(d) {
     const cons = (d && d.state && d.state.barn && d.state.barn.consumables) || {};
     return Object.keys(cons)
-      .filter((k) => (FERT_KEYS.includes(k) || TRAP_KEYS.includes(k)) && POSITIVE(cons[k]))
-      .map((k) => ({ id: k, n: cons[k], name: ITEM_NAMES[k] || k, trap: TRAP_KEYS.includes(k) }));
+      .filter((k) => (FERT_KEYS.includes(k) || TRAP_KEYS.includes(k) || TREAT_KEYS.includes(k)) && POSITIVE(cons[k]))
+      .map((k) => ({
+        id: k, n: cons[k], name: ITEM_NAMES[k] || k,
+        trap: TRAP_KEYS.includes(k), treat: TREAT_KEYS.includes(k),
+      }));
+  }
+
+  /** 某块地当前可用的道具（与站点前端「道具」列表条件一致） */
+  function usableItems(d, p) {
+    if (!p || p.rotten || p.mutation === 'evil') return [];
+    const all = itemList(d);
+    if (p.crop_id) {
+      if (num(p.progress, 0) >= 100) return [];
+      // 温室不能用防护药剂（前端 disabled: q.is_greenhouse && tr.has(Di)）
+      return p.is_greenhouse ? all.filter((x) => !x.treat) : all;
+    }
+    // 空耕地只能「预先防护」，且仅露天
+    if (p.soil_state === 'tilled' && !p.is_greenhouse) return all.filter((x) => x.treat);
+    return [];
   }
 
   /** 判据照抄前端源码，避免「按钮点了报错」 */
@@ -382,13 +417,17 @@
       case 'debug':
         return !!p.has_bugs && alive;
       case 'harvest':
-        return pct >= 100 && !p.rotten;
+        return pct >= 100 && !p.rotten && p.mutation !== 'evil';
       case 'fertilize':
-        return !!p.crop_id && pct < 100 && alive && itemList(d).length > 0;
-      case 'purify':
-        return p.mutation === 'evil';
+        return usableItems(d, p).length > 0;
+      case 'purify': {
+        const cons = (((d || {}).state || {}).barn || {}).consumables || {};
+        return p.mutation === 'evil' && num(cons.purifier, 0) > 0;
+      }
+      case 'shovel':
+        return !!p.crop_id && pct < 100 && alive;
       case 'uproot':
-        return !!p.crop_id && alive;
+        return p.mutation === 'evil';
       default:
         return false;
     }
@@ -641,14 +680,14 @@
       : '<span class="empty">这块地当前没有可执行动作</span>';
 
     const seeds = seedList(d).filter((x) => seedClassOk(d, x.id, plotClassOf(p)));
-    const items = itemList(d);
+    const items = avail.includes('fertilize') ? usableItems(d, p) : [];
     const seedPick = seeds.length
       ? `<div class="pick"><span>种子</span><select data-pick="seed">${seeds
         .map((s) => `<option value="${s.id}"${s.id === getSeed() ? ' selected' : ''}>${s.name} ×${s.n}</option>`)
         .join('')}</select></div>` : '';
     const itemPick = items.length
       ? `<div class="pick"><span>道具</span><select data-pick="item">${items
-        .map((s) => `<option value="${s.id}"${s.id === getItem() ? ' selected' : ''}>${s.name} ×${s.n}${s.trap ? ' (陷阱)' : ''}</option>`)
+        .map((s) => `<option value="${s.id}"${s.id === getItem() ? ' selected' : ''}>${s.name} ×${s.n}${s.trap ? ' (陷阱)' : s.treat ? ' (防护)' : ''}</option>`)
         .join('')}</select></div>` : '';
 
     selEl.innerHTML = `
@@ -820,7 +859,8 @@
     const all = m.plots;
     const cnt = (fn) => all.filter(fn).length;
     const t = {
-      ready: cnt((p) => p && p.progress >= 100 && !p.rotten),
+      ready: cnt((p) => p && p.progress >= 100 && !p.rotten && p.mutation !== 'evil'),
+      evil: cnt((p) => p && p.mutation === 'evil'),
       dry: cnt((p) => p && p.crop_id && p.soil_state === 'dry' && p.progress < 100 && !p.is_greenhouse),
       bugs: cnt((p) => p && p.has_bugs && !p.rotten),
       weeds: cnt((p) => p && p.has_weeds && !p.rotten),
@@ -835,6 +875,7 @@
       ['🌿 杂草', t.weeds, t.weeds > 0],
       ['🥀 枯烂', t.rotten, t.rotten > 0],
       ['🧱 板结', t.compacted, t.compacted > 0],
+      ['😈 邪恶植物', t.evil, t.evil > 0],
       ['◻ 空地', t.empty, false],
     ].map(([lb, n, hot]) => `<span class="${hot ? 'hot' : ''}">${lb} <b>${n}</b></span>`).join('');
 
@@ -847,7 +888,7 @@
     tabsEl.querySelectorAll('button').forEach((b) => {
       const key = b.dataset.tab;
       const list = byTab[key] || [];
-      const nReady = list.filter((p) => p && p.progress >= 100 && !p.rotten).length;
+      const nReady = list.filter((p) => p && p.progress >= 100 && !p.rotten && p.mutation !== 'evil').length;
       b.classList.toggle('on', key === activeTab);
       b.textContent = (TAB_LABEL[key] || key) + ' ' + list.length + (nReady ? ' ·' + nReady + '熟' : '');
     });
@@ -858,7 +899,7 @@
       ? list.map((p) => cellHtml(p, d)).join('')
       : '<div class="hint" style="grid-column:1/-1">暂无地块</div>';
 
-    const total = t.ready + t.dry + t.bugs + t.weeds + t.rotten + t.compacted;
+    const total = t.ready + t.dry + t.bugs + t.weeds + t.rotten + t.compacted + t.evil;
     const badge = ballEl.querySelector('i');
     badge.textContent = total;
     badge.classList.toggle('on', total > 0);
@@ -923,7 +964,8 @@
     if (!p) { setLog('<span class="err">地块不存在</span>'); return; }
     if (!canDo(action, p, d)) { setLog('<span class="err">当前状态不允许该动作，已忽略</span>'); return; }
 
-    if (action === 'uproot' && !confirm(`确认铲除 #${plotId} 的作物？不可撤销。`)) return;
+    if (action === 'shovel' && !confirm(`确认铲除 #${plotNo(p)} 的作物（生长 ${num(p.progress, 0)}%）？不可撤销。`)) return;
+    if (action === 'uproot' && !confirm('确认铲除这块地的邪恶植物？不可撤销。')) return;
 
     const body = { action, plot_id: plotId };
     if (action === 'plant') {
@@ -933,11 +975,17 @@
       if (!picked) { setLog(`<span class="err">仓库没有可种在${CLASS_LABEL[cls]}的种子</span>`); return; }
       body.crop_id = picked;
     }
+    if (action === 'shovel') {
+      // 前端：la('shovel', { crop_id, planted_at })；服务端用 planted_at 做并发校验
+      body.crop_id = p.crop_id;
+      if (p.planted_at != null) body.planted_at = p.planted_at;
+    }
     if (action === 'fertilize') {
-      const it = getItem() || (itemList(d)[0] && itemList(d)[0].id);
-      if (!it) { setLog('<span class="err">仓库没有可用道具</span>'); return; }
-      body.item_id = it;
-      if (TRAP_KEYS.includes(it)) body.action = 'set_trap'; // 辣椒陷阱/枯萎贴纸走 set_trap
+      const usable = usableItems(d, p);
+      const pick = usable.some((x) => x.id === getItem()) ? getItem() : (usable[0] && usable[0].id);
+      if (!pick) { setLog('<span class="err">这块地当前没有可用道具</span>'); return; }
+      body.item_id = pick;
+      body.action = itemActionOf(pick); // 药剂 treat / 陷阱 set_trap / 其余 fertilize
     }
 
     busy = true;
@@ -1093,11 +1141,17 @@
     const c = (d.catalog || {})[cropId] || {};
     return !!c.tea === (cls === 'tea');
   }
-  /** 露天要应季；温室 / 茶田不看季节（温室吃反季无惩罚，茶田前端只用 tea 标记筛选） */
+  /**
+   * 露天要应季；温室 / 茶田不看季节（温室吃反季无惩罚，茶田前端只用 tea 标记筛选）。
+   * 站点季节字段可能是「四季」或包含多季的字符串（前端：season==='四季' || season.includes(当前季)）。
+   */
   function seedSeasonOk(d, cropId, cls) {
     if (cls !== 'outdoor') return true;
     const c = (d.catalog || {})[cropId] || {};
-    return !c.season || c.season === (d.world || {}).season;
+    const s = c.season;
+    if (!s || s === '四季') return true;
+    const cur = (d.world || {}).season || '';
+    return String(s).includes(cur);
   }
 
   /** 自动挑种子：该类地块有库存的种子里，按「售价/生长秒数」性价比最高 */
@@ -1114,11 +1168,11 @@
     return list[0].id;
   }
 
-  /** 施肥：玩家指定的肥料优先，没指定就按「提质 → 增产 → 堆肥 → 营养液」 */
+  /** 施肥：玩家指定的肥料优先，没指定就按 FERT_KEYS（提质 → 增产 → 堆肥 → 催熟 → 变异） */
   function fertItem(d) {
     const cons = (((d || {}).state || {}).barn || {}).consumables || {};
-    if (cfg.fertItem && num(cons[cfg.fertItem], 0) > 0) return cfg.fertItem;
-    for (const k of ['fertilizer_quality', 'fertilizer_yield', 'compost', 'growth_potion']) {
+    if (cfg.fertItem && FERT_KEYS.includes(cfg.fertItem) && num(cons[cfg.fertItem], 0) > 0) return cfg.fertItem;
+    for (const k of FERT_KEYS) {
       if (num(cons[k], 0) > 0) return k;
     }
     return null;
@@ -1172,38 +1226,50 @@
   const lotsOf = (d) => (d && Array.isArray(d.storage) ? d.storage : []);
   function lotCropId(l) {
     if (!l) return '';
-    if (l.kind === 'processed' || l.kind === 'fish' || l.kind === 'seed') return '';
     const it = String(l.item || '');
+    // 加工品（前端：kind==='processed' → 直接比 item）；鱼/种子不参与作物订单
+    if (l.kind === 'processed') return it;
+    if (l.kind === 'fish' || l.kind === 'seed') return '';
     const i = it.lastIndexOf('_');
     return i > 0 ? it.slice(0, i) : it;
   }
-  /** 某作物的可用份数（未过期、未绑定，含已为自己的订单留料的批次） */
-  function stockOf(d, crop, opt) {
+  /**
+   * 某作物的可用份数。reserveKey = 订单留料键 `${day}:${round}:${index}`：
+   * 前端 ba(e, t, n) 的语义 —— 过期排除；reserved 且不是自己这张订单才排除。
+   */
+  function stockOf(d, crop, reserveKey) {
     const now = num(d.server_time, 0);
     return lotsOf(d)
-      .filter((l) => l && l.item && num(l.expires_at, 0) > now && !l.bound)
-      .filter((l) => !opt || !opt.reservedOnly || !l.reserved)
+      .filter((l) => l && l.item && num(l.expires_at, 0) > now)
+      .filter((l) => !l.reserved || l.reserved === reserveKey)
       .filter((l) => lotCropId(l) === crop)
       .reduce((s, l) => s + num(l.count, 0), 0);
   }
-  /** 普通品质、非巨大、未留料的份数 —— 决定交订单能不能 allow_rare=false */
-  function normalStockOf(d, crop) {
+  /** 普通品质、非巨大份数 —— 决定交订单能否 allow_rare=false（前端 ba(e,t,true)） */
+  function normalStockOf(d, crop, reserveKey) {
     const now = num(d.server_time, 0);
     return lotsOf(d)
-      .filter((l) => l && l.item === crop + '_normal' && num(l.expires_at, 0) > now
-        && !l.bound && !l.reserved && !l.giant)
+      .filter((l) => l && num(l.expires_at, 0) > now
+        && (!l.reserved || l.reserved === reserveKey))
+      .filter((l) => (l.kind === 'processed'
+        ? l.item === crop
+        : l.item === crop + '_normal' && !l.giant))
       .reduce((s, l) => s + num(l.count, 0), 0);
   }
 
   /** 能交的订单（库存够且未完成）。body 见前端：{order_id, day, round, earliest, allow_rare} */
   function orderOps(d) {
     const orders = ((d.state || {}).orders) || [];
+    const day = num((d.world || {}).day, 0);
+    const round = num((d.state || {}).order_round, 0);
     const ops = [];
     orders.forEach((o, i) => {
       if (!o || o.done) return;
-      if (stockOf(d, o.crop_id) >= num(o.amount, 0)) {
+      const reserveKey = `${day}:${round}:${i}`; // 前端 _a(t) = day:round:index
+      const need = num(o.amount, 0);
+      if (stockOf(d, o.crop_id, reserveKey) >= need) {
         ops.push({
-          kind: 'order', index: i, allowRare: normalStockOf(d, o.crop_id) < num(o.amount, 0),
+          kind: 'order', index: i, allowRare: normalStockOf(d, o.crop_id, reserveKey) < need,
           note: `交订单 ${o.title || ''} ${o.crop_id}×${o.amount}`,
         });
       }
@@ -1223,16 +1289,19 @@
     const stamina = num(d.stamina, num(s.stamina, 0));
     const ops = [];
 
-    const ready = plots.filter((p) => p.crop_id && num(p.progress, 0) >= 100 && !p.rotten);
+    const ready = plots.filter((p) => p.crop_id && num(p.progress, 0) >= 100
+      && !p.rotten && p.mutation !== 'evil');
     const bugs = plots.filter((p) => p.has_bugs && !p.rotten && p.mutation !== 'evil');
     const weeds = plots.filter((p) => p.has_weeds && !p.rotten && p.mutation !== 'evil');
     const dry = plots.filter((p) => p.crop_id && p.soil_state === 'dry'
       && num(p.progress, 0) < 100 && !p.is_greenhouse && !p.rotten && p.mutation !== 'evil');
-    const empty = plots.filter((p) => !p.crop_id && p.soil_state === 'tilled');
+    const empty = plots.filter((p) => !p.crop_id && p.soil_state === 'tilled'
+      && !p.rotten && !p.withered && p.mutation !== 'evil');
     const dead = plots.filter((p) => p.rotten || p.withered);
     // v3：收获会累积土壤负担（soil_load /4），满 4 后地块变 compacted 板结；
     // 板结/未翻的空地不翻土就无法播种（前端只认 soil_state === 'tilled' 可种）
-    const hard = plots.filter((p) => !p.crop_id && !p.rotten && !p.withered && p.soil_state !== 'tilled');
+    const hard = plots.filter((p) => !p.crop_id && !p.rotten && !p.withered
+      && p.mutation !== 'evil' && p.soil_state !== 'tilled');
 
     if (cfg.harvest && ready.length) {
       if (cfg.batch && ready.length >= 2) ops.push({ kind: 'batch', action: 'harvest', note: `收获 ×${ready.length}` });
@@ -1260,7 +1329,7 @@
 
       const plantOp = (p, crop) => {
         const cat = (d.catalog || {})[crop] || {};
-        const off = !!(cat.season && cat.season !== (d.world || {}).season && plotClassOf(p) === 'outdoor');
+        const off = !seedSeasonOk(d, crop, plotClassOf(p));
         return {
           kind: 'single', action: 'plant', plot_id: p.plot_id,
           extra: { crop_id: crop },
@@ -1269,27 +1338,30 @@
       };
 
       const buys = new Map();
+      const usedSeed = {}; // 露天与温室可能选到同一种子，库存要跨分区扣减
       for (const cls of ['outdoor', 'greenhouse', 'tea']) {
         const list = byCls[cls];
         if (!list.length) continue;
         const seed = chooseSeed(d, cls);
         if (seed) {
           // 按种子库存限流，避免一串「库存不足」
-          const n = Math.min(list.length, stockOfSeed(seed));
+          const avail = Math.max(0, stockOfSeed(seed) - (usedSeed[seed] || 0));
+          const n = Math.min(list.length, avail);
           list.slice(0, n).forEach((p) => ops.push(plantOp(p, seed)));
+          usedSeed[seed] = (usedSeed[seed] || 0) + n;
         } else if (cfg.buy) {
           const pick = bestBuy(d, cls);
           if (pick) {
             const cur = buys.get(pick.id);
-            buys.set(pick.id, { pick, amount: (cur ? cur.amount : 0) + list.length });
+            buys.set(pick.id, { pick, plots: (cur ? cur.plots : 0) + list.length });
           }
         }
       }
-      // 同一种子多个分区缺 → 合并成一次买种
-      buys.forEach(({ pick, amount }) => {
+      // 同一种子多个分区缺 → 合并成一次买种（前端 Za：amount 固定 1，数量由 fill_empty 决定）
+      buys.forEach(({ pick, plots }) => {
         ops.push({
-          kind: 'buy', item_id: pick.id, amount,
-          maxUnitPrice: pick.coins, note: `买种 ${pick.cat.name || pick.id} ×${amount}`,
+          kind: 'buy', item_id: pick.id, maxUnitPrice: pick.coins,
+          note: `买种 ${pick.cat.name || pick.id}（补 ${plots} 块空地）`,
         });
       });
     }
@@ -1313,12 +1385,15 @@
     }
 
     if (cfg.fertilize) {
-      const cons = ((s.barn || {}).consumables) || {};
-      const it = FERT_KEYS.find((k) => num(cons[k], 0) > 0 && !TRAP_KEYS.includes(k));
+      const it = fertItem(d); // 玩家指定肥料优先；未指定按提质→增产→堆肥→催熟→变异
       if (it) {
-        plots.filter((p) => p.crop_id && num(p.progress, 0) < 100 && !p.rotten && !p.fertilizer)
+        plots.filter((p) => p.crop_id && num(p.progress, 0) < 100
+          && !p.rotten && p.mutation !== 'evil' && !p.fertilizer)
           .slice(0, 2)
-          .forEach((p) => ops.push({ kind: 'single', action: 'fertilize', plot_id: p.plot_id, extra: { item_id: it } }));
+          .forEach((p) => ops.push({
+            kind: 'single', action: 'fertilize', plot_id: p.plot_id, extra: { item_id: it },
+            note: `施肥 ${CLASS_LABEL[plotClassOf(p)]}${plotNo(p)}（${ITEM_NAMES[it] || it}）`,
+          }));
       }
     }
 
@@ -1375,10 +1450,32 @@
     return null;
   }
 
+  /**
+   * 邻居列表（v3 接口带 offset / has_more 分页）：逐页拉到没有下一页为止。
+   * 单页 24 户时只发 1 次 GET；超过一页也不会漏掉后面的邻居。
+   */
   async function fetchNeighbors() {
-    const data = await apiGet('/farm/neighbors', { offset: 0 });
-    const list = data.neighbors || data.items || data.list || [];
-    return { data, list: Array.isArray(list) ? list : [] };
+    const all = [];
+    const seen = new Set();
+    let data = null;
+    let offset = 0;
+    for (let page = 0; page < 5; page += 1) {
+      const res = await apiGet('/farm/neighbors', { offset });
+      if (!data) data = res;
+      const raw = (res && (res.neighbors || res.items || res.list)) || [];
+      if (!Array.isArray(raw) || !raw.length) break;
+      let added = 0;
+      for (const n of raw) {
+        const id = n && (n.id || n.user_id || n.uid);
+        if (id && !seen.has(id)) { seen.add(id); all.push(n); added += 1; }
+      }
+      if (!added || !res.has_more) break;
+      const next = num(res.offset, NaN);
+      const nextOff = Number.isFinite(next) && next > offset ? next : offset + raw.length;
+      if (nextOff <= offset) break;
+      offset = nextOff;
+    }
+    return { data, list: all };
   }
 
   /**
@@ -1450,10 +1547,12 @@
     // 摘要里字段很全（progress/can_steal/steal_remaining/soil_state…），
     // 所以「全量扫描」是零请求的 —— 每轮把 24 户全算一遍，不漏任何一户
     const summaryOf = (n) => (Array.isArray(n.plots) ? n.plots.filter((p) => p && typeof p === 'object') : []);
+    // 前端 Sr(e)=!rotten && progress===100 && !!can_steal；Cr(e)=缺水可帮浇
     const ripeOf = (n) => summaryOf(n).filter((p) => !p.rotten && num(p.progress, 0) >= 100
-      && p.can_steal !== false && num(p.steal_remaining, 1) > 0);
+      && !!p.can_steal && num(p.steal_remaining, 1) > 0);
     const needyOf = (n) => summaryOf(n).filter((p) => !p.rotten && (p.has_bugs || p.has_weeds
-      || (p.crop_id && p.soil_state === 'dry' && !p.is_greenhouse)));
+      || (p.crop_id && p.soil_state === 'dry' && num(p.progress, 0) < 100
+        && p.mutation !== 'evil' && !p.is_greenhouse)));
 
     const total = res.list.length;
     const scored = [];
@@ -1512,7 +1611,8 @@
       if (cfg.help) {
         const needy = plots
           .filter((p) => p && !p.rotten && (p.has_bugs || p.has_weeds
-            || (p.crop_id && p.soil_state === 'dry' && !p.is_greenhouse)))
+            || (p.crop_id && p.soil_state === 'dry' && num(p.progress, 0) < 100
+              && p.mutation !== 'evil' && !p.is_greenhouse)))
           .slice(0, 2);
         for (const p of needy) {
           if (!cfg.master || helped >= HELP_MAX) break;
@@ -1525,15 +1625,18 @@
       // 偷菜：温和模式 —— 对方有防御就整户跳过，绝不硬闯
       if (cfg.steal && stole < STEAL_MAX) {
         const dogChance = num(def.dog && def.dog.chance, 0);
-        const guardChance = num(def.guard_chance, 0);
+        // v3 防御支持多名守卫（guards[]，旧版单守卫字段 guard_chance 仍在）
+        const guards = Array.isArray(def.guards) ? def.guards : [];
+        const guardChance = Math.max(num(def.guard_chance, 0), ...guards.map((g) => num(g && g.chance, 0)));
+        const combined = num(def.combined_chance, 0);
         const limit = num(cfg.stealGuard, 30);
-        const risky = dogChance >= limit || guardChance >= limit || !!def.has_traps;
+        const risky = dogChance >= limit || guardChance >= limit || combined >= limit || !!def.has_traps;
         if (risky) {
-          setLog(`　跳过偷菜：${nm} 有防御（狗 ${dogChance}% · 守卫 ${guardChance}%${def.has_traps ? ' · 陷阱' : ''}）`);
+          setLog(`　跳过偷菜：${nm} 有防御（狗 ${dogChance}% · 守卫 ${guardChance}%${combined ? ` · 综合 ${combined}%` : ''}${def.has_traps ? ' · 陷阱' : ''}）`);
         } else {
           const ripe = plots
             .filter((p) => p && !p.rotten && num(p.progress, 0) >= 100
-              && p.can_steal !== false && num(p.steal_remaining, 1) > 0)
+              && !!p.can_steal && num(p.steal_remaining, 1) > 0)
             .slice(0, 2);
           if (!ripe.length) setLog(`　${nm} 无成熟可偷`);
           for (const p of ripe) {
@@ -1566,6 +1669,7 @@
    * 可售 = count>0 && expires_at>now && !reserved && !bound（同前端 yt）。
    * 先 sell-batch-preview 拿 gross，再 sell-batch 带 min_total=gross 保底成交。
    */
+  const SELL_CHUNK = 1000; // 前端 Tt：每笔 sell-batch 最多 1000 个批次
   async function maybeSell(d, force) {
     if (!cfg.sell && !force) return;
     if (!d) return;
@@ -1593,55 +1697,65 @@
       if (sellMark === dayKey) return;
     }
 
-    // v3：仓库改成 storage 批次数组；可售 = 未过期、未留料、未绑定、有剩余份数
+    // v3：仓库改成 storage 批次数组；可售 = 未过期、未留料、未绑定、有剩余份数（同前端 Et）
     const now = num(d.server_time, 0);
     const lots = lotsOf(d).filter((l) => l && num(l.count, 0) > 0
       && num(l.expires_at, 0) > now && !l.reserved && !l.bound);
     if (!lots.length) { if (force) setLog('仓库里没有可卖的批次'); return; }
 
-    // 定时模式：有货才标记当天已触发，避免失败后每分钟重试炸仓库
-    if (!force) {
-      sellMark = dayKey;
-      try { localStorage.setItem(LS_SELL_MARK, dayKey); } catch { /* noop */ }
-    }
-
     const keys = [...new Set(lots.map((l) => l.item))];
     setLog(`<span class="ok">▶ ${force ? '立即' : '定时'}卖菜 · ${keys.length} 种 / ${lots.length} 批</span>`);
-    const body = { lots: lots.map((l) => ({ lot_id: l.id, amount: num(l.count, 0) })) };
 
-    // 先预览拿报价（前端 sell-batch-preview → gross），再带 min_total 成交
-    let pv;
-    try {
-      pv = await postWithRetry('/farm/barn/sell-batch-preview', body);
-    } catch (e) {
-      setLog(`<span class="err">✗ 卖菜预览失败：${(e && e.message) || e}</span>`);
-      return;
-    }
-    const gross = num(pv && (pv.gross ?? pv.total ?? pv.wallet), 0);
-    if (!(gross > 0)) {
-      setLog(`<span class="err">卖菜预览没有有效报价，已取消（${JSON.stringify(pv && Object.keys(pv).slice(0, 8))}）</span>`);
-      return;
-    }
-    setLog(`　预估总额 ${gross} · 税 ${num(pv.tax, 0)} · 提存 ${num(pv.reserve, 0)} · 随身 ${num(pv.wallet, 0)}`);
+    const chunks = [];
+    for (let i = 0; i < lots.length; i += SELL_CHUNK) chunks.push(lots.slice(i, i + SELL_CHUNK));
+    const coins0 = num((((lastState || d).state || {}).garden_coins), 0);
+    let soldLots = 0;
 
-    if (!cfg.master && !force) { setLog('已手动停止卖菜'); return; }
-    const coins0 = num(((lastState || d).state || {}).garden_coins, 0);
-    try {
-      const res = await postWithRetry('/farm/barn/sell-batch', { ...body, min_total: gross });
-      setLog(`<span class="ok">✓ 卖菜成功 · ${(res && res.message) || 'ok'}</span>`);
-      absorb(res);
-      if (lastState) render(lastState);
-    } catch (e) {
-      setLog(`<span class="err">✗ 卖菜失败：${(e && e.message) || e}</span>`);
-      return;
+    for (let ci = 0; ci < chunks.length; ci += 1) {
+      const chunk = chunks[ci];
+      const body = { lots: chunk.map((l) => ({ lot_id: l.id, amount: num(l.count, 0) })) };
+
+      // 先预览拿报价（前端 sell-batch-preview → gross），再带 min_total 成交
+      let pv;
+      try {
+        pv = await postWithRetry('/farm/barn/sell-batch-preview', body);
+      } catch (e) {
+        setLog(`<span class="err">✗ 卖菜预览失败：${(e && e.message) || e}</span>`);
+        break;
+      }
+      const gross = num(pv && (pv.gross ?? pv.total ?? pv.wallet), 0);
+      if (!(gross > 0)) {
+        setLog(`<span class="err">卖菜预览没有有效报价，已取消（${JSON.stringify(pv && Object.keys(pv).slice(0, 8))}）</span>`);
+        break;
+      }
+      setLog(`　第 ${ci + 1}/${chunks.length} 批 · 预估 ${gross} · 税 ${num(pv.tax, 0)} · 提存 ${num(pv.reserve, 0)} · 随身 ${num(pv.wallet, 0)}`);
+
+      if (!cfg.master && !force) { setLog('已手动停止卖菜'); break; }
+      // 预览成功后再标记当天已触发：预览失败（只读）可在窗口内重试；成交阶段失败当天不再重复卖
+      if (!force && sellMark !== dayKey) {
+        sellMark = dayKey;
+        try { localStorage.setItem(LS_SELL_MARK, dayKey); } catch { /* noop */ }
+      }
+      try {
+        const res = await postWithRetry('/farm/barn/sell-batch', { ...body, min_total: gross });
+        setLog(`<span class="ok">✓ 卖菜成功 · ${(res && res.message) || 'ok'}</span>`);
+        absorb(res);
+        if (lastState) render(lastState);
+      } catch (e) {
+        setLog(`<span class="err">✗ 卖菜失败：${(e && e.message) || e}</span>`);
+        break;
+      }
+      soldLots += chunk.length;
+      await sleep(300);
     }
-    await sleep(300);
+
+    if (!soldLots) return;
     try { await fetchState(true); } catch { /* noop */ }
     const gained = num((((lastState || {}).state || {}).garden_coins), 0) - coins0;
     stat.soldKinds += keys.length;
-    stat.soldUnits += lots.reduce((t, l) => t + num(l.count, 0), 0);
+    stat.soldUnits += lots.slice(0, soldLots).reduce((t, l) => t + num(l.count, 0), 0);
     stat.soldCoins += Math.max(0, gained);
-    setLog(`<span class="ok">卖菜完成：${keys.length} 种 / ${lots.length} 批${gained ? ` · +${gained} 金币` : ''}</span>`);
+    setLog(`<span class="ok">卖菜完成：${keys.length} 种 / ${soldLots} 批${gained ? ` · +${gained} 金币` : ''}</span>`);
     renderLedger();
   }
 
@@ -1657,9 +1771,10 @@
       let data;
       if (op.kind === 'batch') data = await postWithRetry('/farm/plot/batch', { action: op.action });
       else if (op.kind === 'buy') {
+        // 前端 Za：{item_id, amount: 1, fill_empty: true, max_unit_price} —— fill_empty 时 amount 恒为 1
         data = await postWithRetry('/farm/shop/buy', {
           item_id: op.item_id,
-          amount: op.amount,
+          amount: 1,
           fill_empty: true,
           max_unit_price: op.maxUnitPrice,
         });
@@ -1767,7 +1882,7 @@
 
     const ops = planRound(d);
     eng.pending = ops.length;
-    let didTill = false;
+    let didTill = false, didHarvest = false, didBuy = false;
 
     if (!ops.length) {
       eng.reason = '无事可做';
@@ -1786,6 +1901,8 @@
         const res = await autoPost(op);
         done += 1;
         if (res === 'ok' && op.action === 'till') didTill = true;
+        if (res === 'ok' && op.action === 'harvest') didHarvest = true;
+        if (res === 'ok' && op.kind === 'buy') didBuy = true;
         if (res === 'ok') eng.fails = 0;
         else if (res === 'hard') {
           eng.fails += 1;
@@ -1829,7 +1946,8 @@
 
     try { await fetchState(true); } catch { /* noop */ }
     try { await maybeSell(lastState); } catch (e) { setLog(`<span class="err">✗ 卖菜：${(e && e.message) || e}</span>`); }
-    schedule(eng.pending > 0 || didTill ? 12 : undefined);
+    // 翻土/收获/买种之后状态刚变（出现可播种空地或新种子），12s 后立刻补一轮
+    schedule(eng.pending > 0 || didTill || didHarvest || didBuy ? 12 : undefined);
   }
 
   function startEngine() {
